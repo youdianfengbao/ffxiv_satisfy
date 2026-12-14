@@ -1,4 +1,4 @@
-﻿using clib.Services;
+using clib.Services;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
@@ -7,6 +7,7 @@ using Dalamud.Interface.Windowing;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
 using FFXIVClientStructs.FFXIV.Client.Game.UI;
+using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
 using FFXIVClientStructs.Interop;
 using Lumina.Excel.Sheets;
@@ -20,7 +21,6 @@ public unsafe class MainWindow : Window, IDisposable
     private readonly Achievements _achi = new();
     private readonly List<NPCInfo> _npcs = [];
     private readonly List<(uint Currency, int Amount, int Count)> _rewards = [];
-    private bool _wasLoaded;
 
     private static readonly Dictionary<uint, string> CurrencyNames = new()
     {
@@ -34,6 +34,8 @@ public unsafe class MainWindow : Window, IDisposable
     public MainWindow() : base("Satisfier")
     {
         _achi.AchievementProgress += OnAchievementProgress;
+        Service.ClientState.Login += OnLogin;
+        Service.ClientState.Logout += OnLogout;
 
         TitleBarButtons.Add(new() { Icon = FontAwesomeIcon.Cog, IconOffset = new(1), Click = _ => ImGui.OpenPopup("###config") });
 
@@ -72,33 +74,26 @@ public unsafe class MainWindow : Window, IDisposable
 
     public void Dispose()
     {
+        Service.ClientState.Login -= OnLogin;
+        Service.ClientState.Logout -= OnLogout;
         _achi.AchievementProgress -= OnAchievementProgress;
         _achi.Dispose();
     }
 
-    public override void PreOpenCheck()
-    {
-        var isLoaded = UIState.Instance()->PlayerState.IsLoaded;
-        if (_wasLoaded == isLoaded)
-            return;
+    private void OnLogin()
+        => IsOpen = Plugin.Config.AutoShowIfIncomplete && SatisfactionSupplyManager.Instance()->GetRemainingAllowances() > 0 && _npcs.Any(n => n.IsUnlocked);
 
-        if (isLoaded)
-        {
-            IsOpen = Plugin.Config.AutoShowIfIncomplete && SatisfactionSupplyManager.Instance()->GetRemainingAllowances() > 0 && _npcs.Any(n => n.IsUnlocked);
-        }
-        else
-        {
-            foreach (var npc in _npcs)
-                npc.AchievementStart = npc.AchievementMax = 0;
-            IsOpen = false;
-        }
-        _wasLoaded = isLoaded;
+    private void OnLogout(int type, int code)
+    {
+        foreach (var npc in _npcs)
+            npc.AchievementStart = npc.AchievementMax = 0;
+        IsOpen = false;
     }
 
     public override void Draw()
     {
         DrawConfig();
-        if (_wasLoaded)
+        if (UIState.Instance()->PlayerState.IsLoaded)
         {
             UpdateData();
             DrawMainTable();
@@ -107,6 +102,30 @@ public unsafe class MainWindow : Window, IDisposable
 
         if (Plugin.Config.ShowDebugUI && ImGui.CollapsingHeader("调试"))
             DrawDebug();
+    }
+
+    public bool StartTurnIn(uint npcRowId, int kind)
+    {
+        if (!UIState.Instance()->PlayerState.IsLoaded || Svc.Automation.Running || _npcs.Find(n => n.Index + 1 == npcRowId) is not { } npc)
+            return false;
+
+        UpdateData();
+        if (!npc.IsUnlocked || npc.MaxDeliveries - npc.UsedDeliveries <= 0)
+            return false;
+
+        AutoCommon? task = kind switch
+        {
+            0 => new AutoCraft(npc),
+            1 => new AutoGather(npc),
+            2 => new AutoFish(npc),
+            _ => null
+        };
+        if (task == null)
+            return false;
+
+        IsOpen = true;
+        Svc.Automation.Start(task);
+        return true;
     }
 
     private void DrawConfig()
@@ -120,59 +139,14 @@ public unsafe class MainWindow : Window, IDisposable
     {
         _rewards.Clear();
 
-        var inst = SatisfactionSupplyManager.Instance();
-        var bonusOverrideRow = inst->BonusGuaranteeRowId != 0xFF ? inst->BonusGuaranteeRowId : Calculations.CalculateBonusGuarantee();
-        var bonusOverride = bonusOverrideRow >= 0 ? Service.LuminaRow<SatisfactionBonusGuarantee>((uint)bonusOverrideRow) : null;
-        var supplySheet = Service.LuminaSheetSubrow<SatisfactionSupply>()!;
         foreach (var npc in _npcs)
         {
-            var sheetIndex = (byte)(npc.Index + 1);
-            if (Service.LuminaRow<SatisfactionNpc>((uint)npc.Index) is { QuestRequired.RowId: var questId })
-                npc.Unlocked = QuestManager.IsQuestComplete(questId);
-            npc.Rank = inst->SatisfactionRanks[npc.Index];
-            npc.SatisfactionCur = inst->Satisfaction[npc.Index];
-            npc.SatisfactionMax = Service.LuminaRow<SatisfactionNpc>(sheetIndex)!.Value.SatisfactionNpcParams[npc.Rank].SatisfactionRequired;
-            npc.UsedDeliveries = inst->UsedAllowances[npc.Index];
-            npc.Requests = npc.Rank > 0 ? Calculations.CalculateRequestedItems(npc.SupplyIndex, inst->SupplySeed) : [];
-            Array.Fill(npc.IsBonusOverride, false);
-            if (npc.Rank == 5 && bonusOverride != null)
-            {
-                npc.IsBonusOverride[0] = bonusOverride.Value.BonusDoH.Contains(sheetIndex);
-                npc.IsBonusOverride[1] = bonusOverride.Value.BonusDoL.Contains(sheetIndex);
-                npc.IsBonusOverride[2] = bonusOverride.Value.BonusFisher.Contains(sheetIndex);
-            }
-            var supplyRows = supplySheet.GetRow(npc.SupplyIndex);
             for (int i = 0; i < npc.Requests.Length; ++i)
             {
-                npc.EffectiveRequests[i] = npc.Requests[i];
-                var supply = supplyRows[(int)npc.Requests[i]];
-                if (npc.IsBonusOverride[i] && !supply.IsBonus)
-                {
-                    for (ushort j = 0; j < supplyRows.Count; ++j)
-                    {
-                        var supplyOverride = supplyRows[j];
-                        if (supplyOverride.Slot == supply.Slot && supplyOverride.IsBonus)
-                        {
-                            supply = supplyOverride;
-                            npc.EffectiveRequests[i] = j;
-                            break;
-                        }
-                    }
-                }
-                npc.IsBonusEffective[i] = npc.IsBonusOverride[i] || supply.IsBonus;
-                npc.Rewards[i] = supply.Reward.RowId;
-                npc.TurnInItems[i] = supply.Item.RowId;
-
                 var reward = Service.LuminaRow<SatisfactionSupplyReward>(npc.Rewards[i])!.Value;
                 AddPotentialReward(reward.SatisfactionSupplyRewardData[0].RewardCurrency, reward.SatisfactionSupplyRewardData[0].QuantityHigh * reward.BonusMultiplier / 100, npc.MaxDeliveries - npc.UsedDeliveries);
                 AddPotentialReward(reward.SatisfactionSupplyRewardData[1].RewardCurrency, reward.SatisfactionSupplyRewardData[1].QuantityHigh * reward.BonusMultiplier / 100, npc.MaxDeliveries - npc.UsedDeliveries); // todo: don't add at low level?..
             }
-
-            if (npc.GatherData == null || npc.GatherData.GatherItemId != npc.TurnInItems[1])
-                npc.GatherData = new(npc.TurnInItems[1]);
-
-            if (npc.FishData == null || npc.FishData.FishItemId != npc.TurnInItems[2])
-                npc.FishData = new(npc.TurnInItems[2]);
 
             if (npc.AchievementMax == 0 && npc.AchievementId != 0 && Plugin.Config.AutoFetchAchievements)
                 _achi.Request(npc.AchievementId);
@@ -183,7 +157,7 @@ public unsafe class MainWindow : Window, IDisposable
         var rewardSpan = CollectionsMarshal.AsSpan(_rewards);
         if (rewardSpan.Length > 0)
         {
-            var remainingAllowances = inst->GetRemainingAllowances();
+            var remainingAllowances = SatisfactionSupplyManager.Instance()->GetRemainingAllowances();
             int mergeDest = 0;
             rewardSpan[0].Count = Math.Min(rewardSpan[0].Count, remainingAllowances);
             for (int i = 1; i < _rewards.Count; ++i)
@@ -232,6 +206,8 @@ public unsafe class MainWindow : Window, IDisposable
         ImGui.TableHeadersRow();
         foreach (var npc in _npcs)
         {
+            if (!npc.IsUnlocked && Plugin.Config.HideLocked)
+                continue;
             using var id = ImRaii.PushId(npc.Index);
 
             ImGui.TableNextColumn();
@@ -252,9 +228,7 @@ public unsafe class MainWindow : Window, IDisposable
 
             ImGui.TableNextColumn();
             if (npc.AchievementMax > 0)
-                ImGui.ProgressBar((float)npc.AchievementCur / npc.AchievementMax,
-                    new(120, 0),
-                    $"{npc.AchievementCur} / {npc.AchievementMax} ({(npc.AchievementMax - npc.AchievementCur) / 6.0:0.0})");
+                ImGui.ProgressBar((float)npc.AchievementCur / npc.AchievementMax, new(120, 0), $"{npc.AchievementCur} / {npc.AchievementMax} ({(npc.AchievementMax - npc.AchievementCur) / 6.0:0.0})");
             else if (npc.AchievementId != 0 && !Plugin.Config.AutoFetchAchievements && ImGui.Button("Fetch...", new(120, 0)))
                 _achi.Request(npc.AchievementId);
 
@@ -320,7 +294,7 @@ public unsafe class MainWindow : Window, IDisposable
             ImGui.Text($"{npc.Name}");
             var supplyRows = supplySheet.GetRow(npc.SupplyIndex);
             ImGui.Text($"#{npc.Index}: rank={npc.Rank}, supply={npc.SupplyIndex} ({supplyRows.Count} subrows), satisfaction={npc.SatisfactionCur}/{npc.SatisfactionMax}, usedAllowances={npc.UsedDeliveries}");
-            ImGui.Text($"InProgress: {Game.IsTurnInSupplyInProgress(npc)}");
+            ImGui.Text($"InProgress: {AgentSatisfactionSupply.IsOpenFor(npc)}, Unlocked: {npc.IsUnlocked}");
             for (var i = 0; i < npc.Requests.Length; ++i)
             {
                 var item = supplyRows[(int)npc.Requests[i]].Item;
@@ -356,7 +330,7 @@ public unsafe class MainWindow : Window, IDisposable
         ImGui.Text($"Achievement state: complete={ui->Achievement.State}, progress={ui->Achievement.ProgressRequestState}");
 
         var agentSat = AgentSatisfactionSupply.Instance();
-        var addonSat = Game.GetFocusedAddonByID(agentSat->AddonId);
+        var addonSat = RaptureAtkUnitManager.GetFocusedAddonById(agentSat->AddonId);
         ImGui.Text($"AgentSat: {agentSat->IsAgentActive()}/{(addonSat != null ? addonSat->IsVisible : null)}, id={agentSat->NpcInfo.Id}");
 
         var agentReq = AgentNpcTrade.Instance();

@@ -2,6 +2,8 @@ using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Plugin.Ipc;
 using Dalamud.Plugin.Ipc.Exceptions;
 using FFXIVClientStructs.FFXIV.Client.Game;
+using FFXIVClientStructs.FFXIV.Client.Game.Event;
+using FFXIVClientStructs.FFXIV.Client.Game.Object;
 using System.Numerics;
 using System.Threading;
 using System.Threading.Tasks;
@@ -43,6 +45,16 @@ public static class Movement
     /// <summary>等待 navmesh 就绪超时（传送后新地图需要时间构建）</summary>
     private static readonly TimeSpan NavmeshReadyTimeout = TimeSpan.FromSeconds(60);
 
+    /// <summary>玩家当前位置（原 Game.PlayerPosition，随 Game.cs 删除迁入）</summary>
+    private static unsafe Vector3 PlayerPosition()
+    {
+        var player = GameObjectManager.Instance()->Objects.IndexSorted[0].Value;
+        return player != null ? player->Position : default;
+    }
+
+    /// <summary>跳跃（原 Game.UseAction(GeneralAction, 2)，随 Game.cs 删除迁入）</summary>
+    private static unsafe void Jump() => ActionManager.Instance()->UseAction(ActionType.GeneralAction, 2);
+
     /// <summary>
     /// 寻路移动到目标点。到达 stopDistance 内即返回；多次重算仍无法到达时抛异常（与 clib MoveTo 失败语义一致）。
     /// </summary>
@@ -61,10 +73,10 @@ public static class Movement
         for (int attempt = 0; attempt <= MaxRecalculations; ++attempt)
         {
             ct.ThrowIfCancellationRequested();
-            if (Vector3.Distance(Game.PlayerPosition(), dest) < stopDistance)
+            if (Vector3.Distance(PlayerPosition(), dest) < stopDistance)
                 return;
 
-            var path = await Pathfind(Game.PlayerPosition(), dest, fly, ct);
+            var path = await Pathfind(PlayerPosition(), dest, fly, ct);
             if (path.Count == 0)
             {
                 Service.Log.Warning("vnavmesh: no path found to {Dest} (attempt {Attempt})", dest, attempt + 1);
@@ -141,13 +153,13 @@ public static class Movement
             throw new Exception("vnavmesh is not installed or not loaded; cannot navigate");
         }
 
-        var lastPos = Game.PlayerPosition();
+        var lastPos = PlayerPosition();
         var lastMovement = Environment.TickCount64;
         int stuckCount = 0;
         while (true)
         {
             ct.ThrowIfCancellationRequested();
-            var pos = Game.PlayerPosition();
+            var pos = PlayerPosition();
             if (Vector3.Distance(pos, dest) < stopDistance)
             {
                 Stop();
@@ -164,7 +176,7 @@ public static class Movement
                 throw new Exception("vnavmesh is not installed or not loaded; cannot navigate");
             }
             if (!running)
-                return Vector3.Distance(Game.PlayerPosition(), dest) < stopDistance; // vnavmesh 已停止（到达或失败）
+                return Vector3.Distance(PlayerPosition(), dest) < stopDistance; // vnavmesh 已停止（到达或失败）
 
             var now = Environment.TickCount64;
             if (Vector3.Distance(pos, lastPos) >= StuckTolerance)
@@ -182,7 +194,7 @@ public static class Movement
                 {
                     // 跳跃脱卡（参考 Questionable：第 6 次卡住时跳跃尝试解决）
                     Service.Log.Warning("vnavmesh: stuck, jumping (n={N})", stuckCount);
-                    Game.UseAction(ActionType.GeneralAction, 2);
+                    Jump();
                 }
                 else
                 {

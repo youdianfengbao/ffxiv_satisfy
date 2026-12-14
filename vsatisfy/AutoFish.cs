@@ -1,3 +1,4 @@
+using FFXIVClientStructs.FFXIV.Client.Game;
 using clib.TaskSystem;
 using Lumina.Excel.Sheets;
 using System.Threading.Tasks;
@@ -18,7 +19,7 @@ public sealed class AutoFish(NPCInfo npc) : AutoCommon
             throw new Exception("Fish or turn-in data is not initialized");
 
         var turnInItemId = npc.FishData.FishItemId;
-        var remainingFish = remainingTurnins - Game.NumItemsInInventory(turnInItemId, 1);
+        var remainingFish = remainingTurnins - InventoryManager.GetItemCount(turnInItemId, 1);
         if (remainingFish > 0)
         {
             Status = "前往渔点";
@@ -35,9 +36,8 @@ public sealed class AutoFish(NPCInfo npc) : AutoCommon
         else // TODO: full auto...
         {
             Status = "前往交付地";
-            // 图莱尤拉(1185): 禁止同区域二次以太之光传送
-            await TeleportTo(npc.TerritoryId, npc.CraftData.TurnInLocation,
-                allowSameZoneTeleport: npc.TerritoryId != 1185);
+            if (Service.ClientState.TerritoryType != npc.TerritoryId)
+                await TeleportTo(npc.TerritoryId, npc.CraftData.TurnInLocation, allowSameZoneTeleport: false);
 
             Status = $"正在交付 {remainingTurnins}x {ItemName(turnInItemId)}";
             TrySprint();

@@ -1,8 +1,10 @@
+using FFXIVClientStructs.FFXIV.Client.UI.Agent;
+using FFXIVClientStructs.FFXIV.Client.Game;
+using FFXIVClientStructs.FFXIV.Client.Game.Event;
 using clib.Extensions;
 using clib.TaskSystem;
 using Dalamud.Game.ClientState.Conditions;
-using FFXIVClientStructs.FFXIV.Client.Game;
-using FFXIVClientStructs.FFXIV.Client.UI.Agent;
+using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using System.Numerics;
 using System.Threading.Tasks;
@@ -12,8 +14,23 @@ namespace Satisfy;
 // common automation utilities
 public abstract class AutoCommon : TaskBase
 {
-    /// <summary>SatisfactionSupply 的采集品槽位索引（TurnInItems[1]，AutoGather 用；制作=0，钓鱼=2）</summary>
-    private const int GatherSlot = 1;
+    private enum TurnInState
+    {
+        Talk,
+        YesNo,
+        RequestFill, // waiting for item
+        RequestHandOver, // waiting for hand over
+        RequestWait, // busy
+        SupplyMenu, // need to deliver
+        NpcMenu, // npc selectstring
+        CloseMenu, // close selectstring
+        CloseSupply,
+        Busy,
+        Idle, // nothing open, deliveries left
+        Finished,
+    }
+
+    private const int MaxAttempts = 3;
 
     /// <summary>尝试使用冲刺, 冷却中则忽略</summary>
     protected static void TrySprint()
@@ -25,29 +42,10 @@ public abstract class AutoCommon : TaskBase
         }
     }
 
-    /// <summary>检查是否需要重选 SelectTurnIn（重选去重：若 Supply agent 已 active 且按名字窗口 Ready，则不再重发点击）</summary>
-    protected static bool ShouldRetrySelectTurnIn()
-    {
-        unsafe
-        {
-            var agent = AgentSatisfactionSupply.Instance();
-            if (agent != null && agent->IsAgentActive())
-            {
-                var addonByName = AtkStage.Instance()->RaptureAtkUnitManager->GetAddonByName("SatisfactionSupply");
-                if (addonByName != null && addonByName->AtkValues != null)
-                {
-                    // Supply agent 已 active 且窗口已有数据，不再重选
-                    return false;
-                }
-            }
-        }
-        return true; // agent 未激活或窗口无数据，允许重选
-    }
-
     /// <summary>
     /// 使用自建 vnavmesh 寻路移动到目标点。
     /// 替代 clib 的 MoveTo（其内部 SimpleMove.PathfindAndMoveCloseTo 的 range=3 触发 vnavmesh
-    /// GoalRadiusHeuristic 负启发式，在障碍物场景会撞墙）。失败时抛异常，语义与 clib MoveTo 一致。
+    /// GoalRadiusHeuristic 负启发式，在障碍物场景会撞墙）。
     /// </summary>
     /// <param name="dest">目标点（世界坐标）</param>
     /// <param name="stopDistance">停止距离（米），默认 6（NPC 对话交互距离内即停再交互；
@@ -59,92 +57,162 @@ public abstract class AutoCommon : TaskBase
     protected async Task TurnIn(NPCInfo npc, int slot)
     {
         using var scope = BeginScope("TurnIn");
-        try
-        {
-            await TurnInCore(npc, slot);
-        }
-        catch (Exception)
-        {
-            // 任务失败时把挂起的对话/交付窗口关掉, 用户无需手动 ESC
-            Game.CloseTurnInUi();
-            throw;
-        }
-    }
-
-    private async Task TurnInCore(NPCInfo npc, int slot)
-    {
         if (npc.CraftData is null || npc.RemainingTurnins(slot) is 0) return;
 
-        // 【0.0.0.38 原文】清场后 vsatisfy 自己交互 NPC 从头走交付链
-        ErrorIf(!Game.InteractWith(npc.CraftData.TurnInInstanceId), "Failed to interact with turn-in NPC");
-
-        // 跳过 Talk 对话；等待提交界面打开或对话选项菜单弹出
-        await WaitUntilSkipping(() => Game.IsTurnInSupplyInProgress(npc) || Game.IsSelectStringAddonActive(), "WaitDialog", UiSkipOptions.Talk);
-
-        // 若弹出对话选项菜单，选择第一项（交换道具）
-        if (Game.IsSelectStringAddonActive())
+        var itemId = npc.TurnInItems[slot];
+        TurnInState? state = null;
+        var acted = false;
+        string? lastHandOverError = null;
+        string? lastSceneTasks = null;
+        // a delivery is queued from Deliver until the remaining count drops. without this it'd double hand in if something like scrip overcap happens
+        var delivery = DeliveryPhase.None;
+        var loggedDeliveryWait = false;
+        var remaining = npc.RemainingTurnins(slot);
+        var interacts = 0;
+        while (true)
         {
-            Game.SelectTurnIn();
-            await WaitUntilSkipping(() => Game.IsTurnInSupplyInProgress(npc), "WaitDialog", UiSkipOptions.Talk);
-        }
+            var curRemaining = npc.RemainingTurnins(slot);
+            if (curRemaining != remaining)
+            {
+                remaining = curRemaining;
+                interacts = 0;
+                delivery = DeliveryPhase.None;
+            }
+            if (delivery == DeliveryPhase.Requested && IsRequestFilled(itemId))
+                delivery = DeliveryPhase.Filled; // or like queued to be filled
 
-        while (npc.RemainingTurnins(slot) > 0)
-        {
-            Status = "交付中";
-            Service.Log.Debug($"TurnIn: 交付循环开始，RemainingTurnins={npc.RemainingTurnins(slot)}");
+            var sceneTasks = EventFramework.PendingSceneTasks;
+            if (sceneTasks != lastSceneTasks)
+            {
+                Log($"scene tasks: {sceneTasks}");
+                lastSceneTasks = sceneTasks;
+            }
 
-            await WaitUntilSkipping(() => npc.RemainingTurnins(slot) <= 0 || Game.IsTurnInSupplyInProgress(npc), "WaitDialog", UiSkipOptions.Talk);
-            if (npc.RemainingTurnins(slot) <= 0)
+            var next = GetTurnInState(npc, itemId, remaining);
+            if (next != state)
+            {
+                Log($"turn-in state: {state} -> {next} ({remaining} left)");
+                state = next;
+                acted = false;
+                lastHandOverError = null;
+            }
+            if (next == TurnInState.Finished)
                 break;
 
-            if (slot == GatherSlot)
+            var canAct = !acted && !EventFramework.HasPendingSceneTasks;
+            Status = $"Turning in {ItemName(itemId)} ({remaining} left): {next}";
+            switch (next)
             {
-                // 【采集交付】Questionable 一步法：FireCallback(2,[1,1]) 一触即发 + 等待 RemainingAllowances 变化
-                // （0.49 对 AutoGather 采集交付实测通过）
-                ushort previousAllowances = (ushort)npc.RemainingTurnins(slot);
-
-                Service.Log.Debug($"TurnIn: TurnInSupplyGather 调用前，RemainingTurnins={npc.RemainingTurnins(slot)}");
-                Game.TurnInSupplyGather();
-
-                // 【Questionable 完成判定】等待 RemainingAllowances 变化（服务端确认）
-                await WaitWhile(() => npc.RemainingTurnins(slot) == previousAllowances && npc.RemainingTurnins(slot) > 0, "WaitAllowanceChange");
-
-                Service.Log.Debug($"TurnIn: RemainingAllowances 变化，Previous={previousAllowances}, Current={npc.RemainingTurnins(slot)}");
+                case TurnInState.Talk:
+                    AddonTalk.Progress();
+                    break;
+                case TurnInState.YesNo when canAct:
+                    acted = true;
+                    AddonSelectYesno.Yes();
+                    break;
+                case TurnInState.NpcMenu when canAct:
+                    acted = true;
+                    AddonSelectString.Select(0);
+                    break;
+                case TurnInState.CloseMenu when canAct:
+                    acted = true;
+                    AtkUnitBase.CloseAddon("SelectString");
+                    break;
+                case TurnInState.RequestFill when canAct:
+                    acted = true;
+                    var index = AgentNpcTrade.IndexOfRequest(itemId);
+                    if (!AgentNpcTrade.FillRequest(index))
+                        Log($"failed to fill slot {index}: {AddonRequest.GetState()}");
+                    break;
+                case TurnInState.RequestHandOver when canAct:
+                    var handOverError = AddonRequest.HandOver();
+                    acted = handOverError == null;
+                    if (acted)
+                        Log($"hand over clicked: {AddonRequest.GetState()}");
+                    else if (handOverError != lastHandOverError)
+                        Log($"hand over not clicked ({handOverError}): {AddonRequest.GetState()}");
+                    lastHandOverError = handOverError;
+                    break;
+                case TurnInState.SupplyMenu when canAct:
+                    if (delivery == DeliveryPhase.Filled)
+                    {
+                        if (!loggedDeliveryWait)
+                            Log("supply menu open, but the previous delivery is still in flight; waiting");
+                        loggedDeliveryWait = true;
+                        break;
+                    }
+                    acted = true;
+                    loggedDeliveryWait = false;
+                    if (delivery == DeliveryPhase.Requested)
+                        Log("previous request closed without being filled, delivering again");
+                    Log($"delivering slot {slot} (scene tasks: {sceneTasks})");
+                    AgentSatisfactionSupply.Deliver(slot);
+                    delivery = DeliveryPhase.Requested;
+                    break;
+                case TurnInState.CloseSupply when canAct:
+                    acted = true;
+                    Log($"closing supply menu (scene tasks: {sceneTasks})");
+                    AgentSatisfactionSupply.Close();
+                    break;
+                case TurnInState.Idle when !acted:
+                    acted = true;
+                    delivery = DeliveryPhase.None; // the event ended, whatever was in flight is resolved
+                    ErrorIf(++interacts > MaxAttempts, $"Talked to {npc.Name} {MaxAttempts} times without delivering anything");
+                    ErrorIf(!Service.Objects.TryGetByGameObjectId(npc.CraftData.TurnInInstanceId, out var obj), $"Unable to find {npc.Name}#{npc.CraftData.TurnInInstanceId:X}");
+                    await InteractWith(obj!);
+                    break;
             }
-            else
-            {
-                // 【制作/钓鱼交付】两步法：TurnInSupply(ReceiveEvent) 建请求 → WaitHandIn → TurnInRequestCommit 提交
-                // （0.48/0.38 在 AutoCraft 制作交付上实测通过；一步法写死采集槽位 1，制作交付不可用）
-                // 【细粒度日志】TurnInSupply 前的状态
-                var windowVisible = Game.IsTurnInSupplyInProgress(npc);
-                Service.Log.Debug($"TurnIn: TurnInSupply 调用前，WindowVisible={windowVisible}, RemainingTurnins={npc.RemainingTurnins(slot)}");
-
-                Game.TurnInSupply(slot);
-
-                // 【细粒度日志】TurnInSupply 后的状态
-                windowVisible = Game.IsTurnInSupplyInProgress(npc);
-                Service.Log.Debug($"TurnIn: TurnInSupply 调用后，WindowVisible={windowVisible}");
-
-                await WaitWhile(() => npc.RemainingTurnins(slot) > 0 && !Game.IsTurnInRequestInProgress(npc.TurnInItems[slot]), "WaitHandIn");
-
-                // 【细粒度日志】Commit 前的请求状态
-                if (Game.IsTurnInRequestInProgress(npc.TurnInItems[slot]))
-                {
-                    Service.Log.Debug($"TurnIn: 交付请求进行中，准备提交，ItemId={npc.TurnInItems[slot]}");
-                    Game.TurnInRequestCommit(slot);
-                }
-            }
+            await NextFrame();
         }
-
-        await WaitForCutscene();
     }
 
-    protected async Task WaitForCutscene()
+    private enum DeliveryPhase
     {
-        using var scope = BeginScope(nameof(WaitForCutscene));
-        Status = "等待过场动画";
-        await WaitUntilSkipping(() => Service.Conditions[ConditionFlag.OccupiedInCutSceneEvent], "WaitCutsceneStart", UiSkipOptions.Talk);
-        await WaitUntilSkipping(() => !Service.Conditions[ConditionFlag.OccupiedInCutSceneEvent], "WaitCutsceneEnd", UiSkipOptions.Talk);
+        None,
+        Requested, // Deliver sent, request window not filled yet (closing it now cancels the delivery)
+        Filled, // request was filled, waiting for the remaining count to drop
+    }
+
+    private static unsafe bool IsRequestFilled(uint itemId)
+    {
+        var addon = AddonRequest.Addon;
+        return AgentNpcTrade.IsActive && addon != null && addon->IsSlotFilled(AgentNpcTrade.IndexOfRequest(itemId));
+    }
+
+    private static TurnInState GetTurnInState(NPCInfo npc, uint itemId, int remaining)
+    {
+        if (AtkUnitBase.IsAddonReady("Talk"))
+            return TurnInState.Talk;
+        if (AtkUnitBase.IsAddonReady("SelectYesno"))
+            return TurnInState.YesNo;
+        if (AgentNpcTrade.IsActive)
+        {
+            var index = AgentNpcTrade.IndexOfRequest(itemId);
+            if (index < 0 || AgentNpcTrade.IsSelecting)
+                return TurnInState.RequestWait;
+            if (AddonRequest.IsReadyToHandOver(index))
+                return TurnInState.RequestHandOver;
+            return AtkUnitBase.IsAddonReady("Request") ? TurnInState.RequestFill : TurnInState.RequestWait;
+        }
+
+        var cutscene = Service.Conditions[ConditionFlag.OccupiedInCutSceneEvent];
+        var occupied = cutscene || Service.Conditions[ConditionFlag.OccupiedInEvent] || Service.Conditions[ConditionFlag.OccupiedInQuestEvent] || Service.Conditions[ConditionFlag.Occupied];
+        if (remaining > 0)
+        {
+            if (AgentSatisfactionSupply.IsOpenFor(npc))
+                return TurnInState.SupplyMenu;
+            if (AtkUnitBase.IsAddonReady("SelectString"))
+                return TurnInState.NpcMenu;
+            return occupied ? TurnInState.Busy : TurnInState.Idle;
+        }
+
+        if (AtkUnitBase.IsAddonReady("SelectString"))
+            return TurnInState.CloseMenu;
+        if (cutscene)
+            return TurnInState.Busy;
+        if (AgentSatisfactionSupply.IsVisible)
+            return AgentSatisfactionSupply.IsInteractable ? TurnInState.CloseSupply : TurnInState.Busy;
+        return occupied ? TurnInState.Busy : TurnInState.Finished;
     }
 
     protected static string ItemName(uint itemId) => Service.LuminaRow<Lumina.Excel.Sheets.Item>(itemId)?.Name.ToString() ?? itemId.ToString();

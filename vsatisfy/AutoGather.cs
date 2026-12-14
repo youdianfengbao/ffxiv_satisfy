@@ -1,3 +1,4 @@
+﻿using FFXIVClientStructs.FFXIV.Client.Game;
 using clib.TaskSystem;
 using Dalamud.Plugin.Ipc;
 using System.Threading.Tasks;
@@ -6,10 +7,21 @@ namespace Satisfy;
 
 public sealed class AutoGather(NPCInfo npc) : AutoCommon
 {
-    private readonly ICallGateSubscriber<bool> _isRunning = Service.PluginInterface.GetIpcSubscriber<bool>("Questionable.IsRunning");
-    private readonly ICallGateSubscriber<string, bool> _stop = Service.PluginInterface.GetIpcSubscriber<string, bool>("Questionable.Stop");
-    // uint npcId, uint itemId, byte classJob = ((byte)Job.MIN), int quantity = 1, ushort collectability = 0
-    private readonly ICallGateSubscriber<uint, uint, byte, int, ushort, bool> _startGathering = Service.PluginInterface.GetIpcSubscriber<uint, uint, byte, int, ushort, bool>("Questionable.StartGatheringComplex");
+    private const int JobStarted = 0, JobNoRoute = 2;
+    private const int JobRunning = 1, JobStopping = 2, JobSucceeded = 3;
+    private const int MaxGatherAttempts = 3;
+
+    private readonly ICallGateSubscriber<int> _gatherChillApiVersion = Service.PluginInterface.GetIpcSubscriber<int>("GatherChill.ApiVersion");
+    private readonly ICallGateSubscriber<string, uint, int, (int Result, Guid JobId, string Message)> _gatherChillStartJob = Service.PluginInterface.GetIpcSubscriber<string, uint, int, (int, Guid, string)>("GatherChill.StartJob");
+    private readonly ICallGateSubscriber<string, uint, int, uint, (int Result, Guid JobId, string Message)> _gatherChillStartJobForJob = Service.PluginInterface.GetIpcSubscriber<string, uint, int, uint, (int, Guid, string)>("GatherChill.StartJobForJob");
+    private readonly ICallGateSubscriber<Guid, (int State, int Gathered, int Wanted, string Message)> _gatherChillGetJob = Service.PluginInterface.GetIpcSubscriber<Guid, (int, int, int, string)>("GatherChill.GetJob");
+    private readonly ICallGateSubscriber<string, Guid, bool> _gatherChillCancelJob = Service.PluginInterface.GetIpcSubscriber<string, Guid, bool>("GatherChill.CancelJob");
+    private readonly ICallGateSubscriber<bool> _gatherChillIsBusy = Service.PluginInterface.GetIpcSubscriber<bool>("GatherChill.IsBusy");
+    private readonly ICallGateSubscriber<object> _gatherChillOpenOverlay = Service.PluginInterface.GetIpcSubscriber<object>("GatherChill.OpenOverlay");
+    private readonly ICallGateSubscriber<object> _gatherChillCloseOverlay = Service.PluginInterface.GetIpcSubscriber<object>("GatherChill.CloseOverlay");
+
+    private static string Owner => Service.PluginInterface.Manifest.InternalName;
+
     protected override async Task Execute()
     {
         var remainingTurnins = npc.RemainingTurnins(1);
@@ -19,65 +31,52 @@ public sealed class AutoGather(NPCInfo npc) : AutoCommon
         if (npc.GatherData == null || npc.CraftData == null)
             throw new Exception("Gather or turn-in data is not initialized");
 
-        // 统一交给 Questionable 处理采集与交付
-        await QuestionableGatherAndTurnIn();
+        ErrorIf(!_gatherChillApiVersion.HasFunction || _gatherChillApiVersion.InvokeFunc() < 1, "Gather n Chill is not installed or is out of date");
+
+        var itemId = npc.GatherData.GatherItemId;
+        var remainingGathers = remainingTurnins - InventoryManager.GetItemCount(itemId, (short)npc.GatherData.CollectabilityLow);
+        for (var attempt = 1; remainingGathers > 0; ++attempt)
+        {
+            ErrorIf(attempt > MaxGatherAttempts, $"Still missing {remainingGathers}x {ItemName(itemId)} after {MaxGatherAttempts} gathering attempts");
+            await Gather(itemId, remainingGathers);
+            remainingGathers = remainingTurnins - InventoryManager.GetItemCount(itemId, (short)npc.GatherData.CollectabilityLow);
+        }
+
+        if (Service.ClientState.TerritoryType != npc.TerritoryId)
+        {
+            Status = "传送回 NPC";
+            await TeleportTo(npc.TerritoryId, npc.CraftData.TurnInLocation, allowSameZoneTeleport: false);
+        }
+
+        Status = "前往 NPC";
+        TrySprint();
+        await MoveToDestination(npc.CraftData.TurnInLocation);
+        Status = $"正在交付 {remainingTurnins}x {ItemName(npc.TurnInItems[1])}";
+        await TurnIn(npc, 1);
     }
 
-    private async Task QuestionableGatherAndTurnIn()
+    private async Task Gather(uint itemId, int amount)
     {
-        Status = "使用 Questionable 进行采集与交付";
-        using var scope = BeginScope("GatheringAndTurnIn");
-        using var stop = new OnDispose(() => _stop.InvokeFunc($"{Service.PluginInterface.Manifest.InternalName}"));
-        ErrorIf(!_startGathering.InvokeFunc(npc.TurninId, npc.GatherData!.GatherItemId, (byte)npc.GatherData.ClassJobId, npc.RemainingTurnins(1), (ushort)npc.GatherData.CollectabilityHigh), "Unable to invoke Questionable");
+        Status = "使用 Gather n Chill 采集";
+        using var scope = BeginScope("Gathering");
+        await WaitWhile(_gatherChillIsBusy.InvokeFunc, "Waiting for Gather n Chill to be free");
 
-        // 等待 Questionable 启动（15 秒超时）
-        var deadline = Environment.TickCount64 + 15000;
-        while (Environment.TickCount64 < deadline)
+        // only uses that job's routes; if the item has none for it, let gather n chill pick rather than failing the delivery
+        var classJob = npc.GatherData!.ClassJobId;
+        var (result, jobId, startMessage) = _gatherChillStartJobForJob.InvokeFunc(Owner, itemId, amount, classJob);
+        if (result == JobNoRoute)
         {
-            CancelToken.ThrowIfCancellationRequested();
-            if (_isRunning.InvokeFunc())
-                break;
-            await Task.Delay(250, CancelToken);
+            Warning($"Gather n Chill has no {Service.LuminaRow<Lumina.Excel.Sheets.ClassJob>(classJob)?.Abbreviation} route for {ItemName(itemId)}, letting it pick the job. I think you should tell Ice about this.");
+            (result, jobId, startMessage) = _gatherChillStartJob.InvokeFunc(Owner, itemId, amount);
         }
-        if (!_isRunning.InvokeFunc())
-            throw new Exception("Timed out waiting for Questionable to start");
+        ErrorIf(result != JobStarted, $"Gather n Chill can't gather {ItemName(itemId)}: {startMessage}");
+        using var cancel = new OnDispose(() => _gatherChillCancelJob.InvokeFunc(Owner, jobId));
+        _gatherChillOpenOverlay.InvokeAction();
 
-        // 等待 Questionable 完成采集（超时 30 分钟）
-        var completionDeadline = Environment.TickCount64 + 1800000; // 30 分钟
-        while (_isRunning.InvokeFunc())
-        {
-            CancelToken.ThrowIfCancellationRequested();
+        var job = _gatherChillGetJob.InvokeFunc(jobId);
+        await WaitWhile(() => (job = _gatherChillGetJob.InvokeFunc(jobId)).State is JobRunning or JobStopping, "Waiting for gathering to finish");
+        ErrorIf(job.State != JobSucceeded, $"Gather n Chill stopped gathering {ItemName(itemId)}: {job.Message}");
 
-            // 超时检查
-            if (Environment.TickCount64 >= completionDeadline)
-            {
-                Service.Log.Error("AutoGather: Questionable 执行超时（30 分钟），中止任务");
-                throw new Exception("Questionable execution timeout (30 minutes)");
-            }
-
-            await Task.Delay(250, CancelToken);
-        }
-
-        // Questionable 停止后，若还有剩余交付次数则由 vsatisfy 自建交付收尾
-        if (npc.RemainingTurnins(1) > 0)
-        {
-            Service.Log.Info($"AutoGather: Questionable 采集完成，剩余 {npc.RemainingTurnins(1)} 次交付，开始清场并自建交付");
-
-            // 【清场逻辑】无条件关闭 QST 留下的所有残留界面（Supply/SelectString/Talk）
-            Game.CloseTurnInUi();
-            Service.Log.Debug("AutoGather: 已关闭 QST 残留界面，等待 500ms 稳定");
-            await Task.Delay(500, CancelToken);
-
-            // 【自建交付】vsatisfy 自己交互 NPC 从头走 0.38 交付链
-            Status = "执行自建交付";
-            await TurnIn(npc, 1);
-        }
-
-        // 最终验证交付完成
-        if (npc.RemainingTurnins(1) > 0)
-        {
-            Service.Log.Error($"AutoGather: 交付完成后仍有剩余交付次数 {npc.RemainingTurnins(1)}，交付失败");
-            throw new Exception($"TurnIn completed but {npc.RemainingTurnins(1)} turnins remaining");
-        }
+        _gatherChillCloseOverlay.InvokeAction();
     }
 }
